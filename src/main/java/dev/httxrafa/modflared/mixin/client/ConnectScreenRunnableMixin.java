@@ -28,7 +28,12 @@ public class ConnectScreenRunnableMixin {
             ((IConnectScreen) connectScreen).setStatus(status);
         }
 
-        return Connection.connect(status.state() == TunnelStatus.State.USE ? status.runningTunnel().access().tunnelAddress() : address, holder, connection);
+        var target = status.state() == TunnelStatus.State.USE
+                ? status.runningTunnel().access().tunnelAddress()
+                : (status.state() == TunnelStatus.State.NOT_READY
+                    ? new InetSocketAddress("127.0.0.1", 1)  // fail fast instead of silent timeout
+                    : address);
+        return Connection.connect(target, holder, connection);
     }
 
 }

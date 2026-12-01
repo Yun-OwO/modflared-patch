@@ -14,6 +14,10 @@ public record TunnelStatus(RunningTunnel runningTunnel, State state) {
                     Component.translatable("gui.tunnel.status.use").withStyle(ChatFormatting.AQUA)
             );
             case DONT_USE -> List.of();
+            case NOT_READY -> List.of(
+                    Component.literal("[Modflared] cloudflared 尚未就绪，已阻止连接，请稍后重试").withStyle(ChatFormatting.RED),
+                    Component.literal("[Modflared] cloudflared not ready; connection blocked, retry shortly").withStyle(ChatFormatting.RED)
+            );
             case FAILED_TO_DETERMINE -> List.of(
                     Component.translatable("gui.tunnel.status.failed.0").withStyle(ChatFormatting.RED),
                     Component.translatable("gui.tunnel.status.failed.1").withStyle(ChatFormatting.RED),
@@ -25,6 +29,7 @@ public record TunnelStatus(RunningTunnel runningTunnel, State state) {
     public enum State {
         USE,
         DONT_USE,
+        NOT_READY,
         FAILED_TO_DETERMINE
     }
 

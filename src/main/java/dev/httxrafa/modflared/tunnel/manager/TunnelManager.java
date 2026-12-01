@@ -164,8 +164,10 @@ public class TunnelManager {
 
     public TunnelStatus handleConnect(@NotNull InetSocketAddress address) {
         if(this.cloudflared.get() == null) {
-            Modflared.LOGGER.warn("Modflared is not ready yet, ignoring all connections.");
-            return new TunnelStatus(null, TunnelStatus.State.DONT_USE);
+            // Patched: never silently fall back to the raw address. For a
+            // cloudflare-tunnel-only hostname that yields a guaranteed timeout.
+            Modflared.LOGGER.warn("[modflared-patch] cloudflared not ready; blocking connection to {}", address.getHostName());
+            return new TunnelStatus(null, TunnelStatus.State.NOT_READY);
         }
 
         RunningTunnel runningTunnel = null;
@@ -180,26 +182,29 @@ public class TunnelManager {
 
         if (route != null) {
             runningTunnel = Modflared.TUNNEL_MANAGER.createTunnel(route);
+            if (runningTunnel == null) {
+                // Patched: tunnel failed to start; do not fall back to raw address.
+                Modflared.LOGGER.error("[modflared-patch] failed to start tunnel to {}; blocking connection", route);
+                return new TunnelStatus(null, TunnelStatus.State.NOT_READY);
+            }
             state = TunnelStatus.State.USE;
         }
         return new TunnelStatus(runningTunnel, state);
     }
 
     public void prepareBinary() {
-        Cloudflared.create().whenComplete((version, throwable) -> {
-            if (throwable != null) {
-                Modflared.LOGGER.error(throwable.getMessage(), throwable);
-            } else {
-                version.prepare().whenComplete((unused, throwable1) -> {
-                    if (throwable1 != null) {
-                        Modflared.LOGGER.error(throwable1.getMessage(), throwable1);
-                        displayErrorToast();
-                    } else {
-                        this.cloudflared.set(version);
-                    }
-                });
-            }
-        });
+        // Patched: block until the binary is ready so we never connect before
+        // cloudflared is available. Bundled extraction is synchronous & fast;
+        // the fallback download path gets a bounded wait.
+        try {
+            Cloudflared version = Cloudflared.create().get(10, java.util.concurrent.TimeUnit.SECONDS);
+            version.prepare().get(120, java.util.concurrent.TimeUnit.SECONDS);
+            this.cloudflared.set(version);
+            Modflared.LOGGER.info("[modflared-patch] cloudflared binary is ready");
+        } catch (Throwable throwable) {
+            Modflared.LOGGER.error("[modflared-patch] cloudflared binary NOT ready; tunnel connections will be blocked", throwable);
+            displayErrorToast();
+        }
     }
 
     public void loadForcedTunnels() {
