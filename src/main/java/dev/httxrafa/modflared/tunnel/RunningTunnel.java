@@ -21,7 +21,7 @@ public record RunningTunnel(Access access, Process process) {
                 ProcessBuilder processBuilder = new ProcessBuilder(binary.buildCommand(access));
                 // Since LINUX, MACOSX, and WINDOWS are the only options, this will work to only set the directory for Linux and MacOS
                 if (Platform.get() != Platform.WINDOWS) {
-                    processBuilder.directory(TunnelManager.DATA_FOLDER);
+                    processBuilder.directory(binary.getBinaryDir());
                 }
                 processBuilder.redirectErrorStream(true);
                 var process = processBuilder.start();

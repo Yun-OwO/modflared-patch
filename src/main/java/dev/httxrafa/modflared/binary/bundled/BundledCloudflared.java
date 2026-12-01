@@ -14,14 +14,17 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermission;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 /**
  * Patched variant: cloudflared binary is bundled inside the mod jar, so no
  * GitHub download is required at runtime. The matching binary is extracted
- * into the mod data folder synchronously on startup.
+ * synchronously on startup into a directory that is both writable and
+ * executable (important on Android where the sdcard / game dir is noexec).
  */
 public class BundledCloudflared extends Cloudflared {
 
@@ -30,6 +33,8 @@ public class BundledCloudflared extends Cloudflared {
     private final String resourceName;
     private final String fileName;
     private final boolean tgz;
+    private File binaryDir;
+    private String execName;
 
     public BundledCloudflared(String version, String resourceName, String fileName, boolean tgz) {
         super(version);
@@ -45,23 +50,29 @@ public class BundledCloudflared extends Cloudflared {
     }
 
     @Override
+    public File getBinaryDir() {
+        return binaryDir != null ? binaryDir : TunnelManager.DATA_FOLDER;
+    }
+
+    @Override
     public String[] buildCommand(RunningTunnel.@NotNull Access access) {
-        var command = access.command(fileName, true);
+        String[] command = access.command(execName != null ? execName : fileName, false);
+        // Always use the absolute path of the extracted binary. This avoids
+        // relying on the working directory and sidesteps noexec game dirs.
+        command[0] = new File(binaryDir != null ? binaryDir : TunnelManager.DATA_FOLDER,
+                execName != null ? execName : fileName).getAbsolutePath();
         Modflared.LOGGER.info("[modflared-patch] command: {}", Arrays.toString(command).replace(",", ""));
-        if (Platform.get() == Platform.WINDOWS) {
-            command[0] = "\"" + TunnelManager.DATA_FOLDER.getAbsolutePath() + "\\" + command[0] + "\"";
-        }
         return command;
     }
 
     public File binaryRef() {
-        return new File(TunnelManager.DATA_FOLDER, fileName);
+        return new File(binaryDir != null ? binaryDir : TunnelManager.DATA_FOLDER,
+                execName != null ? execName : fileName);
     }
 
     /**
-     * Selects the bundled binary for the current platform, extracts it (and
-     * writes version.json so Modflared considers the binary installed), and
-     * returns a ready-to-use instance. Returns null if no binary matches.
+     * Selects the bundled binary for the current platform, extracts it into a
+     * writable+executable directory, and returns a ready-to-use instance.
      */
     public static @Nullable BundledCloudflared tryCreate() {
         String res;
@@ -72,14 +83,8 @@ public class BundledCloudflared extends Cloudflared {
 
         Platform platform = Platform.get();
         if (platform == Platform.WINDOWS) {
-            // Windows x86_64 and ARM64 both use the amd64 binary (it is emulated).
-            if (arch.contains("aarch64") || arch.contains("arm64")) {
-                res = "bin/cloudflared-windows-amd64.exe";
-                name = "cloudflared-windows-amd64.exe";
-            } else {
-                res = "bin/cloudflared-windows-amd64.exe";
-                name = "cloudflared-windows-amd64.exe";
-            }
+            res = "bin/cloudflared-windows-amd64.exe";
+            name = "cloudflared-windows-amd64.exe";
         } else if (platform == Platform.MACOSX) {
             if (arch.contains("aarch64") || arch.contains("arm64")) {
                 res = "bin/cloudflared-darwin-arm64.tgz";
@@ -105,7 +110,9 @@ public class BundledCloudflared extends Cloudflared {
         BundledCloudflared instance = new BundledCloudflared(BUNDLED_VERSION, res, name, tgz);
         try {
             instance.extract();
-            Modflared.LOGGER.info("[modflared-patch] bundled cloudflared ready: {} (os={}, arch={})", name, os, arch);
+            instance.execName = name;
+            Modflared.LOGGER.info("[modflared-patch] bundled cloudflared ready: {} in {} (os={}, arch={})",
+                    name, instance.binaryDir, os, arch);
             return instance;
         } catch (Throwable t) {
             Modflared.LOGGER.error("[modflared-patch] failed to extract bundled cloudflared: " + res, t);
@@ -114,53 +121,103 @@ public class BundledCloudflared extends Cloudflared {
     }
 
     private void extract() throws IOException, InterruptedException {
-        Path dataDir = TunnelManager.DATA_FOLDER.toPath();
-        Files.createDirectories(dataDir);
-        Path target = dataDir.resolve(fileName);
+        boolean android = isAndroid();
+        List<Path> candidates = android ? androidCandidates() : desktopCandidates();
 
-        // If already extracted, reuse it (avoid re-extracting 40MB every launch).
-        if (Files.exists(target) && Files.size(target) > 1024) {
-            makeExecutable(target);
-            writeVersionFile();
-            return;
+        IOException last = null;
+        for (Path dir : candidates) {
+            try {
+                Files.createDirectories(dir);
+                Path target = dir.resolve(fileName);
+                // Reuse a previously extracted & executable binary if present.
+                if (!Files.exists(target) || Files.size(target) <= 1024 || !isExecutable(target)) {
+                    copyBinary(dir, target);
+                }
+                makeExecutable(target);
+                if (!verifyExecutable(target)) {
+                    throw new IOException("not executable: " + target);
+                }
+                this.binaryDir = dir.toFile();
+                writeVersionFile(dir);
+                return;
+            } catch (IOException e) {
+                last = e;
+                Modflared.LOGGER.warn("[modflared-patch] binary dir {} unusable: {}", dir, e.getMessage());
+            }
         }
+        throw new IOException("No writable+executable directory found for cloudflared", last);
+    }
 
+    private void copyBinary(Path dir, Path target) throws IOException, InterruptedException {
         try (InputStream in = Modflared.class.getClassLoader().getResourceAsStream(resourceName)) {
             if (in == null) {
                 throw new IOException("Bundled resource not found: " + resourceName);
             }
             if (tgz) {
-                // macOS releases are .tgz archives: unpack to a temp tar, then extract the cloudflared file.
-                Path tmpTgz = dataDir.resolve("__bundled_" + fileName + ".tgz");
+                Path tmpTgz = dir.resolve("__bundled_" + fileName + ".tgz");
                 Files.copy(in, tmpTgz, StandardCopyOption.REPLACE_EXISTING);
-                ProcessBuilder pb = new ProcessBuilder("tar", "-xzf", tmpTgz.toString(), "-C", dataDir.toString(), "cloudflared");
+                ProcessBuilder pb = new ProcessBuilder("tar", "-xzf", tmpTgz.toString(), "-C", dir.toString(), "cloudflared");
                 pb.redirectErrorStream(true);
                 Process p = pb.start();
-                boolean done = p.waitFor(60, TimeUnit.SECONDS);
-                if (!done) {
+                if (!p.waitFor(60, TimeUnit.SECONDS)) {
                     p.destroyForcibly();
                     throw new IOException("tar extraction timed out");
                 }
                 if (p.exitValue() != 0) {
                     throw new IOException("tar extraction failed (exit " + p.exitValue() + ")");
                 }
-                Path unpacked = dataDir.resolve("cloudflared");
-                Files.move(unpacked, target, StandardCopyOption.REPLACE_EXISTING);
+                Files.move(dir.resolve("cloudflared"), target, StandardCopyOption.REPLACE_EXISTING);
                 Files.deleteIfExists(tmpTgz);
             } else {
                 Files.copy(in, target, StandardCopyOption.REPLACE_EXISTING);
             }
         }
-
-        makeExecutable(target);
-        writeVersionFile();
     }
 
-    private void writeVersionFile() throws IOException {
-        Path versionFile = TunnelManager.DATA_FOLDER.toPath().resolve("version.json");
-        // Minimal marker so DownloadedCloudflared.isInstalled() would also be satisfied if ever consulted.
-        String json = "{\"version\":\"" + BUNDLED_VERSION + "\"}";
-        Files.writeString(versionFile, json, StandardCharsets.UTF_8);
+    private List<Path> desktopCandidates() {
+        List<Path> list = new ArrayList<>();
+        list.add(TunnelManager.DATA_FOLDER.toPath());
+        return list;
+    }
+
+    private List<Path> androidCandidates() {
+        List<Path> list = new ArrayList<>();
+        // Data-local/tmp is exec-capable on Android and usually writable by apps.
+        list.add(Paths("/data/local/tmp/modflared"));
+        // java.io.tmpdir on Pojav/FCL typically points to an app-private temp (exec-capable).
+        String tmp = System.getProperty("java.io.tmpdir");
+        if (tmp != null && !tmp.isEmpty()) {
+            list.add(Paths(tmp).resolve("modflared-bin"));
+        }
+        // App private files dir.
+        String home = System.getProperty("user.home");
+        if (home != null && !home.isEmpty()) {
+            list.add(Paths(home).resolve("modflared-bin"));
+        }
+        // Last resort: game dir (may be noexec, but keep as fallback).
+        list.add(TunnelManager.DATA_FOLDER.toPath());
+        return list;
+    }
+
+    private static Path Paths(String s) {
+        return java.nio.file.Paths.get(s);
+    }
+
+    private static boolean isAndroid() {
+        String vendor = System.getProperty("java.vendor", "").toLowerCase();
+        String home = System.getProperty("java.home", "").toLowerCase();
+        String os = System.getProperty("os.name", "").toLowerCase();
+        return vendor.contains("android") || home.contains("/data/") || os.contains("android")
+                || System.getenv("POJAV_HOME") != null || System.getenv("POJAVEXEC") != null;
+    }
+
+    private static boolean isExecutable(Path p) {
+        try {
+            var perms = Files.getPosixFilePermissions(p);
+            return perms.contains(PosixFilePermission.OWNER_EXECUTE);
+        } catch (Exception e) {
+            return p.toFile().canExecute();
+        }
     }
 
     private void makeExecutable(Path path) throws IOException {
@@ -173,5 +230,35 @@ public class BundledCloudflared extends Cloudflared {
         } catch (UnsupportedOperationException e) {
             path.toFile().setExecutable(true, false);
         }
+    }
+
+    /** Actually run the binary with --version to prove the mount allows execution. */
+    private boolean verifyExecutable(Path target) {
+        try {
+            ProcessBuilder pb = new ProcessBuilder(target.toAbsolutePath().toString(), "--version");
+            pb.redirectErrorStream(true);
+            Process p = pb.start();
+            boolean done = p.waitFor(20, TimeUnit.SECONDS);
+            if (!done) {
+                p.destroyForcibly();
+                return false;
+            }
+            int code = p.exitValue();
+            if (code == 0) {
+                try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+                    String line = r.readLine();
+                    Modflared.LOGGER.info("[modflared-patch] verified binary at {}: {}", target, line);
+                }
+            }
+            return code == 0;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void writeVersionFile(Path dir) throws IOException {
+        Path versionFile = dir.resolve("version.json");
+        String json = "{\"version\":\"" + BUNDLED_VERSION + "\"}";
+        Files.writeString(versionFile, json, StandardCharsets.UTF_8);
     }
 }
