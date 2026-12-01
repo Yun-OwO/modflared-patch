@@ -182,19 +182,24 @@ public class BundledCloudflared extends Cloudflared {
 
     private List<Path> androidCandidates() {
         List<Path> list = new ArrayList<>();
-        // Data-local/tmp is exec-capable on Android and usually writable by apps.
-        list.add(Paths("/data/local/tmp/modflared"));
-        // java.io.tmpdir on Pojav/FCL typically points to an app-private temp (exec-capable).
+        // java.io.tmpdir on Pojav/FCL points to the app-private temp dir, which
+        // the app owns (writable) and which is not mounted noexec. Try first.
         String tmp = System.getProperty("java.io.tmpdir");
         if (tmp != null && !tmp.isEmpty()) {
-            list.add(Paths(tmp).resolve("modflared-bin"));
+            Path t = Paths(tmp).resolve("modflared-bin");
+            Modflared.LOGGER.info("[modflared-patch] candidate exec dir: java.io.tmpdir -> {}", t);
+            list.add(t);
         }
-        // App private files dir.
+        // App private files dir (user.home is often the app sandbox on Android).
         String home = System.getProperty("user.home");
         if (home != null && !home.isEmpty()) {
-            list.add(Paths(home).resolve("modflared-bin"));
+            Path h = Paths(home).resolve("modflared-bin");
+            Modflared.LOGGER.info("[modflared-patch] candidate exec dir: user.home -> {}", h);
+            list.add(h);
         }
-        // Last resort: game dir (may be noexec, but keep as fallback).
+        // Data-local/tmp is exec-capable but often only writable by shell; keep as fallback.
+        list.add(Paths("/data/local/tmp/modflared"));
+        // Last resort: game dir (may be noexec on Android, fine on desktop).
         list.add(TunnelManager.DATA_FOLDER.toPath());
         return list;
     }
