@@ -1,0 +1,38 @@
+name: build-patched
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout patched source
+        uses: actions/checkout@v4
+        with:
+          ref: fabric-1.21.11
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'microsoft'
+          cache: gradle
+      - name: Download cloudflared binaries
+        run: |
+          mkdir -p src/main/resources/bin
+          VER=2026.11.2
+          BASE="https://github.com/cloudflare/cloudflared/releases/download/$VER"
+          curl -fsSL "$BASE/cloudflared-windows-amd64.exe" -o src/main/resources/bin/cloudflared-windows-amd64.exe
+          curl -fsSL "$BASE/cloudflared-linux-amd64"      -o src/main/resources/bin/cloudflared-linux-amd64
+          curl -fsSL "$BASE/cloudflared-linux-arm64"      -o src/main/resources/bin/cloudflared-linux-arm64
+          curl -fsSL "$BASE/cloudflared-darwin-amd64.tgz" -o src/main/resources/bin/cloudflared-darwin-amd64.tgz
+          curl -fsSL "$BASE/cloudflared-darwin-arm64.tgz" -o src/main/resources/bin/cloudflared-darwin-arm64.tgz
+          ls -lh src/main/resources/bin/
+      - name: Build
+        run: chmod +x ./gradlew && ./gradlew build --no-daemon
+      - name: Upload patched jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: modflared-patched
+          path: build/libs/*.jar
+          if-no-files-found: error
